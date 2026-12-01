@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Get My Scrap — Admin Panel</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#f4f6f4;color:#12261a}
+header{background:#0b3d22;color:#fff;padding:14px 18px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:5}
+header b{font-size:18px}.green{color:#3ddc84}
+.wrap{max-width:1060px;margin:0 auto;padding:18px}
+.card{background:#fff;border:1px solid #dfe7df;border-radius:14px;padding:16px;margin-bottom:14px}
+h1{font-size:22px;margin:4px 0}h2{font-size:18px;margin:0 0 10px}h3{font-size:15px;margin:12px 0 6px}
+input,select,textarea{width:100%;padding:10px;border:1px solid #c9d4c9;border-radius:9px;margin:5px 0;font-size:15px}
+button{background:#0b7a3d;color:#fff;border:0;padding:10px 16px;border-radius:9px;font-size:15px;cursor:pointer;margin:4px 4px 4px 0}
+button.ghost{background:#fff;color:#0b7a3d;border:1px solid #0b7a3d}button.danger{background:#b42318}button.small{padding:6px 10px;font-size:13px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}.tabs button{background:#e8f2e8;color:#123}.tabs button.on{background:#0b7a3d;color:#fff}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.stat{background:#eaf7ee;border-radius:12px;padding:14px}.stat b{font-size:24px;display:block}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px solid #eee;padding:8px;text-align:left;vertical-align:top}
+.badge{display:inline-block;background:#eaf7ee;color:#0b7a3d;border-radius:20px;padding:3px 9px;font-size:12px}
+.muted{color:#5a6b5a;font-size:13px}.err{color:#b42318}.ok{color:#0b7a3d}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1;min-width:140px}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<header><div><b>GET MY <span class="green">SCRAP</span></b> &nbsp;Admin Panel</div><div><span id="hdrUser" class="muted"></span> <button class="ghost small" id="logoutBtn" style="display:none" onclick="logout()">Logout</button></div></header>
+<div class="wrap" id="app"><p>Loading…</p></div>
+<script>
+const ADMIN_MOBILE="9389842723";
+let token=sessionStorage.getItem("gms_admin_token")||"";
+let DATA={rates:[],blog:[],bookings:[],settings:{connectionKey:"",googleTag:""}};
+const $=s=>document.querySelector(s);
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+async function api(path,method,body){
+  const r=await fetch(path,{method:method||"GET",headers:{"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
+  return r.json();
+}
+async function loadData(){const d=await api("/api/data?token="+encodeURIComponent(token));if(!d.ok){logout(true);return false}DATA=d;return true}
+async function saveData(patch){const d=await api("/api/save","POST",Object.assign({token},patch));if(!d.ok){alert(d.error||"Save failed");return false}return true}
+function money(n){return "₹"+Number(n||0).toLocaleString("en-IN")}
+function bookingTotal(b){return (b.items||[]).reduce((s,it)=>s+(it.qty||0)*(it.rate||0),0)}
+function customers(){const m={};(DATA.bookings||[]).forEach(b=>{const k=b.mobile;if(!m[k])m[k]={name:b.name,mobile:b.mobile,address:b.address||"",bookings:0,total:0};m[k].bookings++;m[k].total+=bookingTotal(b)});return Object.values(m)}
+
+// ---------- auth screens ----------
+async function render(){
+  const st=await api("/api/status");
+  if(st.setupRequired){$("#app").innerHTML=`<div class="card"><h1>Set Admin Password</h1><p class="muted">First login for this Admin Panel. Only the admin number <b>${ADMIN_MOBILE}</b> can set it. No password is stored anywhere else.</p><label>Mobile number</label><input id="m" value="${ADMIN_MOBILE}"><label>New admin password (min 6 characters)</label><input id="p" type="password" placeholder="Choose a strong password"><p id="e" class="err"></p><button onclick="doSetup()">Set password &amp; log in</button></div>`;return}
+  if(!token){$("#app").innerHTML=`<div class="card"><h1>Admin Login</h1><p class="muted">Only for the admin number <b>${ADMIN_MOBILE}</b>.</p><label>Mobile number</label><input id="m" value="${ADMIN_MOBILE}"><label>Password</label><input id="p" type="password" placeholder="Admin password"><p id="e" class="err"></p><button onclick="doLogin()">Log in</button></div>`;return}
+  if(!await loadData())return;
+  $("#logoutBtn").style.display="";$("#hdrUser").textContent="Admin: "+ADMIN_MOBILE;
+  renderPanel("dashboard");
+}
+async function doSetup(){const m=$("#m").value.trim(),p=$("#p").value;const d=await api("/api/setup","POST",{mobile:m,password:p});if(!d.ok){$("#e").textContent=d.error;return}token=d.token;sessionStorage.setItem("gms_admin_token",token);render()}
+async function doLogin(){const m=$("#m").value.trim(),p=$("#p").value;const d=await api("/api/login","POST",{mobile:m,password:p});if(!d.ok){$("#e").textContent=d.error;return}token=d.token;sessionStorage.setItem("gms_admin_token",token);render()}
+function logout(silent){token="";sessionStorage.removeItem("gms_admin_token");$("#logoutBtn").style.display="none";$("#hdrUser").textContent="";if(!silent)render();else render()}
+
+// ---------- panel ----------
+let tab="dashboard";
+function renderPanel(t){tab=t;const b=DATA.bookings||[];const counts={total:b.length,scheduled:0,assigned:0,ontheway:0,completed:0,cancelled:0};
+  b.forEach(x=>{const s=(x.status||"scheduled").toLowerCase();if(s.includes("cancel"))counts.cancelled++;else if(s.includes("complete"))counts.completed++;else if(s.includes("way"))counts.ontheway++;else if(s.includes("assign"))counts.assigned++;else counts.scheduled++});
+  const cust=customers();const rev=b.filter(x=>!(x.status||"").toLowerCase().includes("cancel")).reduce((s,x)=>s+bookingTotal(x),0);
+  const key=DATA.settings.connectionKey||"";
+  let h=`<div class="tabs">${["dashboard","bookings","rates","customers","blog","googletag","connectkey","password"].map(x=>`<button class="${tab===x?"on":""}" onclick="renderPanel('${x}')">${{dashboard:"Dashboard",bookings:"Bookings",rates:"Rates",customers:"Customers",blog:"Blog",googletag:"Google Tag",connectkey:"Connection Key",password:"Change Password"}[x]}</button>`).join("")}</div>`;
+  if(tab==="dashboard"){
+    h+=`<div class="grid"><div class="stat"><b>${counts.total}</b>Total bookings</div><div class="stat"><b>${counts.scheduled}</b>Scheduled</div><div class="stat"><b>${counts.assigned}</b>Executive assigned</div><div class="stat"><b>${counts.ontheway}</b>On the way</div><div class="stat"><b>${counts.completed}</b>Completed</div><div class="stat"><b>${counts.cancelled}</b>Cancelled</div><div class="stat"><b>${cust.length}</b>Customers</div><div class="stat"><b>${money(rev)}</b>Revenue (non-cancelled)</div></div>
+    <div class="card"><h2>Connection Key status</h2>${key?`<p><span class="ok">● Connected</span> — <b>${esc(key)}</b></p>`:`<p class="muted">Not connected — set it in the Connection Key tab, then paste the same key in the customer app (only visible to ${ADMIN_MOBILE}).</p><button onclick="renderPanel('connectkey')">Set up Connection Key</button>`}</div>
+    <div class="card"><h2>Latest bookings</h2>${b.length?b.slice(0,5).map(bookingRow).join(""):"<p class='muted'>No bookings yet. Bookings from the customer app will appear here only after both apps share the same server/Connection Key. Record phone / WhatsApp bookings below.</p>"}<button onclick="renderPanel('bookings')">All bookings</button></div>`;
+  }
+  if(tab==="bookings"){
+    h+=`<div class="card"><h2>Record a booking</h2><div class="row"><input id="nb_name" placeholder="Customer name"><input id="nb_mobile" placeholder="Customer mobile (10 digits)"></div><input id="nb_addr" placeholder="Full address with pincode"><div class="row"><input id="nb_date" type="date"><select id="nb_slot"><option>9:30–11:30 AM</option><option>11:30 AM–1:30 PM</option><option>2:00–4:00 PM</option><option>4:00–6:00 PM</option></select><select id="nb_pay"><option>UPI</option><option>Cash</option></select></div><label>Items (item id : qty, e.g. newspaper:2, iron:5)</label><input id="nb_items" placeholder="newspaper:2, iron:5"><p class="muted">Rates: ${DATA.rates.slice(0,8).map(r=>esc(r.name)+" ₹"+r.rate+"/"+r.unit).join(", ")}…</p><button onclick="recordBooking()">Record booking</button><p id="nb_msg"></p></div>
+    <div class="card"><h2>Bookings (${b.length})</h2><input placeholder="Search by name, mobile or Pickup ID" oninput="filterBookings(this.value)"><div id="blist">${b.map(bookingRow).join("")||"<p class='muted'>No bookings yet.</p>"}</div></div>`;
+  }
+  if(tab==="rates"){
+    h+=`<div class="card"><h2>Scrap Rates (${DATA.rates.length} items)</h2><table><tr><th>Item</th><th>Rate</th><th>Unit</th><th></th></tr>${DATA.rates.map((r,i)=>`<tr><td>${esc(r.name)}<br><span class="muted">${esc(r.note||"")}</span></td><td><input style="width:90px" id="rate_${i}" type="number" value="${r.rate}"></td><td>${esc(r.unit)}</td><td><button class="small" onclick="saveRate(${i})">Save</button></td></tr>`).join("")}</table></div>`;
+  }
+  if(tab==="customers"){
+    h+=`<div class="card"><h2>Customers (${cust.length})</h2>${cust.length?`<table><tr><th>Name</th><th>Mobile</th><th>Bookings</th><th>Total</th><th></th></tr>${cust.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(c.mobile)}</td><td>${c.bookings}</td><td>${money(c.total)}</td><td><a href="https://wa.me/91${esc(c.mobile)}" target="_blank">WhatsApp</a></td></tr>`).join("")}</table>`:"<p class='muted'>No customers yet — customers appear here once their bookings are recorded.</p>"}</div>`;
+  }
+  if(tab==="blog"){
+    h+=`<div class="card"><h2>Add Blog Post</h2><input id="bp_title" placeholder="Title"><input id="bp_tag" placeholder="Tag (e.g. Paper)"><textarea id="bp_body" rows="4" placeholder="Post text"></textarea><button onclick="addBlog()">Publish post</button></div>
+    <div class="card"><h2>Blog Posts (${DATA.blog.length})</h2>${DATA.blog.map(p=>`<div style="border-bottom:1px solid #eee;padding:10px 0"><b>${esc(p.title)}</b> <span class="badge">${esc(p.tag||"")}</span><p class="muted">${esc((p.body||"").slice(0,160))}…</p><button class="small ghost" onclick="editBlog(${p.id})">Edit</button> <button class="small danger" onclick="delBlog(${p.id})">Delete</button></div>`).join("")}</div>`;
+  }
+  if(tab==="googletag"){
+    h+=`<div class="card"><h2>Google Tag</h2><p class="muted">Paste a Google Tag Manager ID (GTM-XXXXXXX), Google Analytics ID (G-XXXXXXX) or a full Google Tag script. A wrong ID or a non-Google script is rejected.</p><input id="gt" placeholder="GTM-XXXXXXX / G-XXXXXXX / full script" value="${esc(DATA.settings.googleTag||"")}"><p id="gt_msg"></p><button onclick="saveGoogleTag()">Save Google Tag</button> <button class="ghost" onclick="removeGoogleTag()">Remove (confirm)</button>${DATA.settings.googleTag?`<p class="ok">Saved: ${esc(DATA.settings.googleTag.slice(0,80))}</p>`:""}</div>`;
+  }
+  if(tab==="connectkey"){
+    h+=`<div class="card"><h2>Connection Key</h2><p class="muted">Like Google Tag: generate a key here, copy it, and paste the same key in the customer app (visible only to ${ADMIN_MOBILE}). Bookings made after the same key is in both places are linked by that key.</p><input id="ck" placeholder="GMS-XXXXXX" value="${esc(key)}"><div><button onclick="genKey()">Generate new key</button><button onclick="saveKey()">Save key</button><button class="ghost" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('ck').value)">Copy</button><button class="danger" onclick="removeKey()">Remove (confirm)</button></div><p id="ck_msg"></p>${key?`<p><span class="ok">● Connected</span> — <b>${esc(key)}</b></p>`:`<p class="muted">Not connected.</p>`}</div>`;
+  }
+  if(tab==="password"){
+    h+=`<div class="card"><h2>Change Password</h2><label>Current password</label><input id="cp_cur" type="password"><label>New password (min 6 characters)</label><input id="cp_new" type="password"><p id="cp_msg"></p><button onclick="changePw()">Change password</button></div>`;
+  }
+  $("#app").innerHTML=h;
+}
+function bookingRow(b){return `<div style="border-bottom:1px solid #eee;padding:10px 0"><b>${esc(b.id)}</b> — ${esc(b.name)} (${esc(b.mobile)}) <span class="badge">${esc(b.status||"scheduled")}</span><br><span class="muted">${(b.items||[]).map(i=>esc(i.name)+" "+i.qty+" × ₹"+i.rate).join(", ")} = <b>${money(bookingTotal(b))}</b> · ${esc(b.date||"")} ${esc(b.slot||"")} · ${esc(b.payment||"")} · Key: ${esc(b.connectKey||"—")}</span><br><button class="small" onclick="setStatus('${b.id}','assigned')">Executive assigned</button><button class="small" onclick="setStatus('${b.id}','on_the_way')">Executive on the way</button><button class="small" onclick="setStatus('${b.id}','completed')">Mark pickup completed</button><button class="small danger" onclick="setStatus('${b.id}','cancelled')">Cancel</button></div>`}
+function filterBookings(q){q=q.toLowerCase();document.querySelectorAll("#blist>div").forEach(d=>{d.style.display=d.textContent.toLowerCase().includes(q)?"":"none"})}
+async function setStatus(id,st){const b=DATA.bookings.find(x=>x.id===id);if(!b)return;b.status=st;if(st==="assigned"&&!b.executive){const n=prompt("Executive name?")||"";const m=prompt("Executive mobile?")||"";b.executive={name:n,mobile:m}}await saveData({bookings:DATA.bookings});renderPanel("bookings")}
+async function recordBooking(){
+  const name=$("#nb_name").value.trim(),mobile=$("#nb_mobile").value.trim();
+  if(!name||!/^[6-9]\d{9}$/.test(mobile)){$("#nb_msg").textContent="Enter customer name and a valid 10-digit mobile.";return}
+  const items=($("#nb_items").value||"").split(",").map(s=>s.trim()).filter(Boolean).map(s=>{const[id,q]=s.split(":");const r=DATA.rates.find(x=>x.id===id.trim());return r?{id:r.id,name:r.name,qty:Number(q)||0,rate:r.rate,unit:r.unit}:null}).filter(Boolean);
+  if(!items.length){$("#nb_msg").textContent="Add at least one item, e.g. newspaper:2";return}
+  const id="SU"+String(1001+DATA.bookings.length);
+  DATA.bookings.unshift({id,name,mobile,address:$("#nb_addr").value.trim(),date:$("#nb_date").value,slot:$("#nb_slot").value,payment:$("#nb_pay").value,items,status:"scheduled",connectKey:DATA.settings.connectionKey||"",createdAt:new Date().toISOString()});
+  await saveData({bookings:DATA.bookings});$("#nb_msg").textContent="Booking "+id+" recorded.";renderPanel("bookings");
+}
+async function saveRate(i){const v=Number($("#rate_"+i).value);if(!(v>0)){alert("Enter a valid rate");return}DATA.rates[i].rate=v;await saveData({rates:DATA.rates});alert("Rate saved: "+DATA.rates[i].name+" ₹"+v)}
+async function addBlog(){const t=$("#bp_title").value.trim(),tg=$("#bp_tag").value.trim(),bd=$("#bp_body").value.trim();if(!t||!bd){alert("Title and text are required");return}const id=Math.max(0,...DATA.blog.map(p=>p.id))+1;DATA.blog.unshift({id,title:t,tag:tg,body:bd,createdAt:new Date().toISOString()});await saveData({blog:DATA.blog});renderPanel("blog")}
+async function editBlog(id){const p=DATA.blog.find(x=>x.id===id);if(!p)return;const t=prompt("Title",p.title);if(t==null)return;p.title=t;const bd=prompt("Text",p.body);if(bd!=null)p.body=bd;await saveData({blog:DATA.blog});renderPanel("blog")}
+async function delBlog(id){if(!confirm("Delete this post?"))return;DATA.blog=DATA.blog.filter(x=>x.id!==id);await saveData({blog:DATA.blog});renderPanel("blog")}
+function validGT(v){return /^GTM-[A-Z0-9]+$/.test(v)||/^G-[A-Z0-9]+$/.test(v)||(/googletagmanager\.com|google-analytics\.com\/g\/|gtag\(/.test(v)&&/google/i.test(v))}
+async function saveGoogleTag(){const v=$("#gt").value.trim();if(!validGT(v)){$("#gt_msg").textContent="Wrong ID or non-Google script — not saved.";$("#gt_msg").className="err";return}DATA.settings.googleTag=v;await saveData({settings:DATA.settings});$("#gt_msg").textContent="Google Tag saved.";$("#gt_msg").className="ok"}
+async function removeGoogleTag(){if(!confirm("Remove the Google Tag?"))return;DATA.settings.googleTag="";await saveData({settings:DATA.settings});renderPanel("googletag")}
+function genKey(){const c="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";let s="GMS-";for(let i=0;i<6;i++)s+=c[Math.floor(Math.random()*c.length)];$("#ck").value=s}
+async function saveKey(){const v=$("#ck").value.trim().toUpperCase();if(!/^GMS-[A-Z0-9]{4,}$/.test(v)){$("#ck_msg").textContent="Key must be GMS- followed by at least 4 letters/numbers.";$("#ck_msg").className="err";return}DATA.settings.connectionKey=v;await saveData({settings:DATA.settings});$("#ck_msg").textContent="Connection Key saved: "+v;$("#ck_msg").className="ok";renderPanel("connectkey")}
+async function removeKey(){if(!confirm("Remove the Connection Key?"))return;if(!confirm("Are you sure? Bookings will no longer be linked by this key."))return;DATA.settings.connectionKey="";await saveData({settings:DATA.settings});renderPanel("connectkey")}
+async function changePw(){const cur=$("#cp_cur").value,nw=$("#cp_new").value;const d=await api("/api/changepassword","POST",{token,currentPassword:cur,newPassword:nw});$("#cp_msg").textContent=d.ok?"Password changed.":(d.error||"Failed");$("#cp_msg").className=d.ok?"ok":"err"}
+render();
+</script>
+</body>
+</html>

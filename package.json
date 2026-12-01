@@ -1,0 +1,1 @@
+{"description":"Get My Scrap — standalone Admin Panel (separate from the customer app)","engines":{"node":">=18"},"license":"UNLICENSED","main":"server.js","name":"get-my-scrap-admin-panel","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
