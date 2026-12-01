@@ -5,7 +5,10 @@
 //   it is stored only as a SHA-256 hash in data.json.
 // - Bookings / rates / blog / settings are stored in data.json (local JSON
 //   file on the server, not in Muse). Bookings start empty; record them
-//   from the panel itself ("Record a booking").
+//   from the panel itself ("Record a booking") or receive them from the
+//   customer app / APK via POST /api/booking (checked against the saved
+//   Connection Key when one is set). CORS is open for /api/booking so the
+//   customer app on another domain can POST to it.
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
@@ -31,7 +34,12 @@ function newToken() { const t = crypto.randomBytes(32).toString("hex"); sessions
 function validToken(t) { const exp = sessions.get(t); if (!exp) return false; if (exp < Date.now()) { sessions.delete(t); return false; } return true; }
 
 function sendJson(res, code, obj) {
-  res.writeHead(code, { "Content-Type": "application/json" });
+  res.writeHead(code, {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS"
+  });
   res.end(JSON.stringify(obj));
 }
 function readBody(req) {
@@ -44,6 +52,16 @@ function readBody(req) {
 
 const server = http.createServer(async (req, res) => {
   const url = decodeURIComponent(req.url.split("?")[0]);
+
+  // ---- CORS preflight for the JSON API ----
+  if (req.method === "OPTIONS" && url.startsWith("/api/")) {
+    res.writeHead(204, {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Headers": "Content-Type",
+      "Access-Control-Allow-Methods": "GET, POST, OPTIONS"
+    });
+    return res.end();
+  }
 
   // ---- JSON API ----
   if (url === "/api/status" && req.method === "GET") {
@@ -94,6 +112,70 @@ const server = http.createServer(async (req, res) => {
     if (body.settings && typeof body.settings === "object") d.settings = { ...d.settings, ...body.settings };
     saveData(d);
     return sendJson(res, 200, { ok: true });
+  }
+
+  // ---- Customer-facing booking receive (no admin token needed) ----
+  // POST /api/booking { connectKey, booking: { id/pickupId, name, mobile,
+  //   address, pincode, date, slot/timeSlot, payment/paymentMethod,
+  //   items: [{name, qty, rate}], total, weight } }
+  // The customer app / APK calls this when a booking is confirmed, so the
+  // booking appears in this panel. When a Connection Key is set in the
+  // panel settings, the sent key must match it (case-insensitive, trimmed);
+  // when no key is set yet, the booking is accepted and marked unlinked.
+  // A retry with the same Pickup ID returns ok without creating a duplicate.
+  if (url === "/api/booking-health" && req.method === "GET") {
+    return sendJson(res, 200, { ok: true });
+  }
+  if (url === "/api/booking" && req.method === "POST") {
+    const body = await readBody(req);
+    const d = loadData();
+    const savedKey = String((d.settings && d.settings.connectionKey) || "").trim();
+    const sentKey = String(body.connectKey || "").trim();
+    if (savedKey) {
+      if (!sentKey || sentKey.toUpperCase() !== savedKey.toUpperCase()) {
+        return sendJson(res, 403, { ok: false, error: "Connection Key does not match the Admin Panel key. Paste the same key in the customer app (My Profile > Connect to Admin Panel)." });
+      }
+    }
+    const b = (body.booking && typeof body.booking === "object") ? body.booking : body;
+    const id = String(b.id || b.pickupId || b.pickup_id || "").trim();
+    const mobile = String(b.mobile || b.phone || b.customerMobile || "").trim();
+    const items = Array.isArray(b.items) ? b.items : [];
+    if (!id) return sendJson(res, 400, { ok: false, error: "Booking needs a Pickup ID." });
+    if (!mobile) return sendJson(res, 400, { ok: false, error: "Booking needs a mobile number." });
+    if (!items.length) return sendJson(res, 400, { ok: false, error: "Booking needs at least one item." });
+    if (!Array.isArray(d.bookings)) d.bookings = [];
+    if (d.bookings.some((x) => String(x.id) === id)) {
+      return sendJson(res, 200, { ok: true, id, duplicate: true });
+    }
+    const address = String(b.address || "");
+    const pincode = String(b.pincode || "");
+    const fullAddress = address && pincode && !address.includes(pincode)
+      ? address + ", " + pincode
+      : (address || pincode);
+    const norm = {
+      id,
+      name: String(b.name || b.customerName || ""),
+      mobile,
+      address: fullAddress,
+      date: String(b.date || b.pickupDate || ""),
+      slot: String(b.slot || b.timeSlot || ""),
+      payment: String(b.payment || b.paymentMethod || ""),
+      items: items.map((it) => ({
+        id: it.id || "",
+        name: String(it.name || it.id || ""),
+        qty: Number(it.qty || it.quantity || 1),
+        rate: Number(it.rate || it.price || 0)
+      })),
+      status: "scheduled",
+      connectKey: savedKey || sentKey,
+      linked: !!savedKey,
+      createdAt: new Date().toISOString()
+    };
+    if (b.total != null || b.estimatedTotal != null) norm.total = Number(b.total != null ? b.total : b.estimatedTotal);
+    if (b.weight != null || b.totalWeight != null) norm.weight = Number(b.weight != null ? b.weight : b.totalWeight);
+    d.bookings.unshift(norm);
+    saveData(d);
+    return sendJson(res, 200, { ok: true, id });
   }
 
   // ---- Static files ----
