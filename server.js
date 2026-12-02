@@ -137,7 +137,11 @@ const server = http.createServer(async (req, res) => {
       }
     }
     const b = (body.booking && typeof body.booking === "object") ? body.booking : body;
-    const id = String(b.id || b.pickupId || b.pickup_id || "").trim();
+    // Prefer the customer app's Pickup ID (e.g. SU1001) over its internal
+    // numeric id: the panel list and search show b.id, so storing the
+    // numeric id here is why a synced booking showed only "1" and could
+    // not be found by its Pickup ID.
+    const id = String(b.pickupId || b.id || b.pickup_id || "").trim();
     const mobile = String(b.mobile || b.phone || b.customerMobile || "").trim();
     const items = Array.isArray(b.items) ? b.items : [];
     if (!id) return sendJson(res, 400, { ok: false, error: "Booking needs a Pickup ID." });
@@ -179,6 +183,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   // ---- Static files ----
+  // Never serve data.json (or any .json) as a static file: it holds the
+  // admin password hash, the Connection Key and all bookings/customers,
+  // and it used to be readable by anyone at /data.json with no login.
+  // The panel reads that data only through /api/data with a valid token.
+  if (url === "/data.json" || path.extname(url) === ".json") {
+    res.writeHead(404);
+    return res.end("Not found");
+  }
   let file = path.join(root, url === "/" ? "index.html" : url);
   if (!file.startsWith(root)) { res.writeHead(403); return res.end(); }
   fs.readFile(file, (err, data) => {
