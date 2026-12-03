@@ -126,6 +126,25 @@ const server = http.createServer(async (req, res) => {
   if (url === "/api/booking-health" && req.method === "GET") {
     return sendJson(res, 200, { ok: true });
   }
+  // ---- Public rates (no token, no Connection Key needed) ----
+  // Rates are public — they are shown to every customer in the app.
+  // The customer app / APK fetches this on load so an Admin Panel rate
+  // change shows there automatically. Rates only: never the password
+  // hash, settings, bookings or customers.
+  if (url === "/api/rates" && req.method === "GET") {
+    const d = loadData();
+    const rates = (Array.isArray(d.rates) ? d.rates : []).map((r) => ({
+      id: String(r.id || ""),
+      name: String(r.name || ""),
+      note: String(r.note || ""),
+      rate: Number(r.rate || 0),
+      strike: r.strike == null ? null : Number(r.strike),
+      unit: String(r.unit || "kg"),
+      category: String(r.category || ""),
+      group: String(r.group || "")
+    }));
+    return sendJson(res, 200, { ok: true, rates });
+  }
   if (url === "/api/booking" && req.method === "POST") {
     const body = await readBody(req);
     const d = loadData();
