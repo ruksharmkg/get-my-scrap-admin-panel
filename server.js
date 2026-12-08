@@ -7,8 +7,10 @@
 //   file on the server, not in Muse). Bookings start empty; record them
 //   from the panel itself ("Record a booking") or receive them from the
 //   customer app / APK via POST /api/booking (checked against the saved
-//   Connection Key when one is set). CORS is open for /api/booking so the
-//   customer app on another domain can POST to it.
+//   Connection Key when one is set, then re-priced server-side from the
+//   panel's own rates, so a client-edited price is rejected). CORS is open
+//   for /api/booking so the customer app on another domain can POST to it.
+//   Login and booking are rate-limited per IP (in-memory).
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
@@ -32,6 +34,27 @@ function saveData(d) { fs.writeFileSync(DATA_FILE, JSON.stringify(d, null, 2)); 
 const sessions = new Map();
 function newToken() { const t = crypto.randomBytes(32).toString("hex"); sessions.set(t, Date.now() + 24 * 3600 * 1000); return t; }
 function validToken(t) { const exp = sessions.get(t); if (!exp) return false; if (exp < Date.now()) { sessions.delete(t); return false; } return true; }
+
+// ---- In-memory rate limiting (per IP; resets on restart) ----
+// Login: at most 10 failed attempts per 15 minutes per IP, then 429.
+// Booking: at most 30 POSTs per hour per IP, then 429.
+const rateLimits = new Map();
+function clientIp(req) {
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return xff || (req.socket && req.socket.remoteAddress) || "unknown";
+}
+function isRateLimited(key, limit, windowMs) {
+  const rec = rateLimits.get(key);
+  if (!rec) return false;
+  if (Date.now() - rec.start > windowMs) { rateLimits.delete(key); return false; }
+  return rec.count >= limit;
+}
+function recordRateHit(key, windowMs) {
+  const now = Date.now();
+  let rec = rateLimits.get(key);
+  if (!rec || now - rec.start > windowMs) { rec = { count: 0, start: now }; rateLimits.set(key, rec); }
+  rec.count += 1;
+}
 
 function sendJson(res, code, obj) {
   res.writeHead(code, {
@@ -80,10 +103,15 @@ const server = http.createServer(async (req, res) => {
   }
   if (url === "/api/login" && req.method === "POST") {
     const body = await readBody(req);
+    const loginKey = "login:" + clientIp(req);
+    if (isRateLimited(loginKey, 10, 15 * 60 * 1000)) {
+      return sendJson(res, 429, { ok: false, error: "Too many failed login attempts. Please try again in 15 minutes." });
+    }
     const d = loadData();
     if (!d.passwordHash) return sendJson(res, 400, { ok: false, error: "No password set yet. Set it on the setup screen first." });
-    if (String(body.mobile || "") !== ADMIN_MOBILE) return sendJson(res, 403, { ok: false, error: "Admin Panel is only for the number 9389842723" });
-    if (hashPw(body.password || "") !== d.passwordHash) return sendJson(res, 401, { ok: false, error: "Wrong password." });
+    if (String(body.mobile || "") !== ADMIN_MOBILE) { recordRateHit(loginKey, 15 * 60 * 1000); return sendJson(res, 403, { ok: false, error: "Admin Panel is only for the number 9389842723" }); }
+    if (hashPw(body.password || "") !== d.passwordHash) { recordRateHit(loginKey, 15 * 60 * 1000); return sendJson(res, 401, { ok: false, error: "Wrong password." }); }
+    rateLimits.delete(loginKey);
     return sendJson(res, 200, { ok: true, token: newToken() });
   }
   if (url === "/api/changepassword" && req.method === "POST") {
@@ -147,6 +175,11 @@ const server = http.createServer(async (req, res) => {
   }
   if (url === "/api/booking" && req.method === "POST") {
     const body = await readBody(req);
+    const bookKey = "booking:" + clientIp(req);
+    if (isRateLimited(bookKey, 30, 60 * 60 * 1000)) {
+      return sendJson(res, 429, { ok: false, error: "Too many booking attempts. Please try again in an hour." });
+    }
+    recordRateHit(bookKey, 60 * 60 * 1000);
     const d = loadData();
     const savedKey = String((d.settings && d.settings.connectionKey) || "").trim();
     const sentKey = String(body.connectKey || "").trim();
@@ -162,10 +195,58 @@ const server = http.createServer(async (req, res) => {
     // not be found by its Pickup ID.
     const id = String(b.pickupId || b.id || b.pickup_id || "").trim();
     const mobile = String(b.mobile || b.phone || b.customerMobile || "").trim();
+    const name = String(b.name || b.customerName || "").trim();
+    const rawAddress = String(b.address || b.fullAddress || "").trim();
     const items = Array.isArray(b.items) ? b.items : [];
     if (!id) return sendJson(res, 400, { ok: false, error: "Booking needs a Pickup ID." });
     if (!mobile) return sendJson(res, 400, { ok: false, error: "Booking needs a mobile number." });
+    if (!name) return sendJson(res, 400, { ok: false, error: "Booking needs a customer name." });
+    if (!rawAddress) return sendJson(res, 400, { ok: false, error: "Booking needs a pickup address." });
     if (!items.length) return sendJson(res, 400, { ok: false, error: "Booking needs at least one item." });
+    // ---- Server-side price validation: never trust the client total ----
+    // Every item is re-priced from the Admin Panel's own rates, so editing
+    // a price to ₹1 in browser dev tools, or sending a fake total, is
+    // rejected here. The stored total is always the recalculated one.
+    const rates = Array.isArray(d.rates) ? d.rates : [];
+    const byId = new Map();
+    const byName = new Map();
+    rates.forEach((r) => {
+      if (r.id) byId.set(String(r.id).trim().toLowerCase(), r);
+      if (r.name) byName.set(String(r.name).trim().toLowerCase(), r);
+    });
+    let recalculatedTotal = 0;
+    const validatedItems = [];
+    for (const it of items) {
+      const itId = String(it.id || "").trim().toLowerCase();
+      const itName = String(it.name || "").trim().toLowerCase();
+      const adminRate = byId.get(itId) || byName.get(itName);
+      if (!adminRate) return sendJson(res, 400, { ok: false, error: "Unknown item in booking: " + String(it.name || it.id || "") });
+      const qty = Number(it.qty != null ? it.qty : it.quantity);
+      if (!Number.isFinite(qty) || qty <= 0) return sendJson(res, 400, { ok: false, error: "Invalid quantity for " + adminRate.name + ": quantity must be more than 0." });
+      const sentRate = (it.rate != null || it.price != null) ? Number(it.rate != null ? it.rate : it.price) : null;
+      if (sentRate !== null && (!Number.isFinite(sentRate) || Math.abs(sentRate - Number(adminRate.rate)) > 0.01)) {
+        return sendJson(res, 400, { ok: false, error: "Rate for " + adminRate.name + " does not match the Admin Panel rate (₹" + adminRate.rate + ")." });
+      }
+      if (it.lineTotal != null) {
+        const lt = Number(it.lineTotal);
+        if (!Number.isFinite(lt) || Math.abs(lt - Number(adminRate.rate) * qty) > 0.01) {
+          return sendJson(res, 400, { ok: false, error: "Line total for " + adminRate.name + " does not match the Admin Panel rate." });
+        }
+      }
+      recalculatedTotal += Number(adminRate.rate) * qty;
+      validatedItems.push({ id: String(adminRate.id || ""), name: String(adminRate.name || ""), qty, rate: Number(adminRate.rate) });
+    }
+    if (!(recalculatedTotal > 0)) return sendJson(res, 400, { ok: false, error: "Booking total must be more than ₹0." });
+    const sentTotal = (b.total != null ? Number(b.total) : (b.estimatedTotal != null ? Number(b.estimatedTotal) : null));
+    if (sentTotal !== null && (!Number.isFinite(sentTotal) || Math.abs(sentTotal - recalculatedTotal) > 0.01)) {
+      return sendJson(res, 400, { ok: false, error: "Booking total (₹" + sentTotal + ") does not match the Admin Panel rates (₹" + recalculatedTotal + ")." });
+    }
+    // A numeric weight, when sent, must be positive. (The app's estWeight
+    // is a text band like "10–25 kg", not a number, so text bands are fine.)
+    const sentWeight = (b.weight != null ? Number(b.weight) : (b.totalWeight != null ? Number(b.totalWeight) : null));
+    if (sentWeight !== null && (!Number.isFinite(sentWeight) || sentWeight <= 0)) {
+      return sendJson(res, 400, { ok: false, error: "Booking weight must be more than 0." });
+    }
     if (!Array.isArray(d.bookings)) d.bookings = [];
     if (d.bookings.some((x) => String(x.id) === id)) {
       return sendJson(res, 200, { ok: true, id, duplicate: true });
@@ -174,28 +255,25 @@ const server = http.createServer(async (req, res) => {
     const pincode = String(b.pincode || "");
     const fullAddress = address && pincode && !address.includes(pincode)
       ? address + ", " + pincode
-      : (address || pincode);
+      : (address || pincode || rawAddress);
     const norm = {
       id,
-      name: String(b.name || b.customerName || ""),
+      name,
       mobile,
       address: fullAddress,
       date: String(b.date || b.pickupDate || ""),
       slot: String(b.slot || b.timeSlot || ""),
       payment: String(b.payment || b.paymentMethod || ""),
-      items: items.map((it) => ({
-        id: it.id || "",
-        name: String(it.name || it.id || ""),
-        qty: Number(it.qty || it.quantity || 1),
-        rate: Number(it.rate || it.price || 0)
-      })),
+      items: validatedItems,
       status: "scheduled",
       connectKey: savedKey || sentKey,
       linked: !!savedKey,
-      createdAt: new Date().toISOString()
+      createdAt: new Date().toISOString(),
+      total: recalculatedTotal
     };
-    if (b.total != null || b.estimatedTotal != null) norm.total = Number(b.total != null ? b.total : b.estimatedTotal);
-    if (b.weight != null || b.totalWeight != null) norm.weight = Number(b.weight != null ? b.weight : b.totalWeight);
+    if (sentWeight !== null) norm.weight = sentWeight;
+    if (typeof b.estWeight === "string" && b.estWeight.trim()) norm.estWeight = b.estWeight.trim();
+    if (typeof b.estimatedWeight === "string" && b.estimatedWeight.trim()) norm.estWeight = b.estimatedWeight.trim();
     d.bookings.unshift(norm);
     saveData(d);
     return sendJson(res, 200, { ok: true, id });
@@ -207,6 +285,12 @@ const server = http.createServer(async (req, res) => {
   // and it used to be readable by anyone at /data.json with no login.
   // The panel reads that data only through /api/data with a valid token.
   if (url === "/data.json" || path.extname(url) === ".json") {
+    res.writeHead(404);
+    return res.end("Not found");
+  }
+  // Never serve dotfiles (.env, .git/config, or any hidden file): they can
+  // hold secrets, and the static handler must not expose them.
+  if (url.split("/").some((seg) => seg.length > 1 && seg.startsWith("."))) {
     res.writeHead(404);
     return res.end("Not found");
   }
